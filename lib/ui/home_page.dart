@@ -7,8 +7,10 @@ import 'package:flutter/services.dart';
 import '../dsp/contraction_detector.dart';
 import '../dsp/rms.dart';
 import '../models/recording_session.dart';
+import '../models/session_summary.dart';
 import '../signal/simulated_emg_source.dart';
 import '../storage/csv_exporter.dart';
+import '../storage/session_repository.dart';
 import 'history_sheet.dart';
 import 'widgets/contraction_list.dart';
 import 'widgets/emg_chart.dart';
@@ -42,8 +44,10 @@ class _EmgHomePageState extends State<EmgHomePage> {
   final List<double> _recRmsUv = <double>[];
   final List<bool> _recActive = <bool>[];
 
-  // Saved sessions history
-  final List<RecordingSession> _sessions = <RecordingSession>[];
+  // Saved sessions history (summaries only; signals stay on disk until needed)
+  final SessionRepository _repository = SessionRepository();
+  final List<SessionSummary> _sessions = <SessionSummary>[];
+  bool _isSaving = false;
 
   // Signal source and detection
   final SimulatedEmgSource _source =
@@ -80,6 +84,26 @@ class _EmgHomePageState extends State<EmgHomePage> {
     super.initState();
     _subscription = _source.samplesUv.listen(_onSamples);
     _source.start();
+    _loadSessions();
+  }
+
+  Future<void> _loadSessions() async {
+    try {
+      final List<SessionSummary> saved = await _repository.listSummaries();
+      if (!mounted) return;
+      setState(() {
+        _sessions
+          ..clear()
+          ..addAll(saved);
+      });
+    } catch (e) {
+      _showMessage('Could not load saved sessions: $e');
+    }
+  }
+
+  void _showMessage(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   @override
@@ -213,27 +237,47 @@ class _EmgHomePageState extends State<EmgHomePage> {
 
     setState(() {
       _isRecording = false;
-      _sessions.insert(0, session);
+      _isSaving = true;
     });
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${reachedLimit ? 'Max session length reached. ' : ''}'
-          'Saved session ${session.id} (${session.contractionCount} contractions)',
-        ),
-      ),
-    );
+    _persistSession(session, reachedLimit: reachedLimit);
   }
 
-  Future<void> _exportSessionCsv(RecordingSession session) async {
+  /// Writes the session to the phone's storage, then adds it to the history.
+  Future<void> _persistSession(
+    RecordingSession session, {
+    required bool reachedLimit,
+  }) async {
     try {
+      final SessionSummary summary = await _repository.save(session);
+      if (!mounted) return;
+      setState(() => _sessions.insert(0, summary));
+      _showMessage(
+        '${reachedLimit ? 'Max session length reached. ' : ''}'
+        'Saved session ${session.id} (${session.contractionCount} contractions)',
+      );
+    } catch (e) {
+      _showMessage('Saving session ${session.id} failed: $e');
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  Future<void> _exportSessionCsv(SessionSummary summary) async {
+    try {
+      final RecordingSession session = await _repository.load(summary);
       await CsvExporter.shareSession(session);
     } catch (e) {
+      _showMessage('CSV export failed: $e');
+    }
+  }
+
+  Future<void> _deleteSession(SessionSummary summary) async {
+    try {
+      await _repository.delete(summary.id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('CSV export failed: $e')),
-      );
+      setState(() => _sessions.removeWhere((s) => s.id == summary.id));
+    } catch (e) {
+      _showMessage('Deleting session failed: $e');
     }
   }
 
@@ -242,6 +286,7 @@ class _EmgHomePageState extends State<EmgHomePage> {
       context,
       sessions: _sessions,
       onExport: _exportSessionCsv,
+      onDelete: _deleteSession,
     );
   }
 
@@ -426,39 +471,67 @@ class _EmgHomePageState extends State<EmgHomePage> {
     );
   }
 
+  /// Buttons sit in fixed slots (Expanded), so nothing moves when a label
+  /// changes, e.g. "Start Session" -> "Stop & Save" during an experiment.
   Widget _buildControls() {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
+    const Widget gap = SizedBox(width: 8);
+    return Column(
       children: [
-        FilledButton.tonalIcon(
-          onPressed: _toggleRunning,
-          icon: Icon(_isRunning ? Icons.pause : Icons.play_arrow),
-          label: Text(_isRunning ? 'Pause' : 'Resume'),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.tonalIcon(
+                onPressed: _toggleRunning,
+                icon: Icon(_isRunning ? Icons.pause : Icons.play_arrow),
+                label: Text(_isRunning ? 'Pause' : 'Resume'),
+              ),
+            ),
+            gap,
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: (_detector.isCalibrating || !_isRunning)
+                    ? null
+                    : _startCalibration,
+                icon: const Icon(Icons.tune),
+                label: const Text('Calibrate'),
+              ),
+            ),
+          ],
         ),
-        OutlinedButton.icon(
-          onPressed:
-              (_detector.isCalibrating || !_isRunning) ? null : _startCalibration,
-          icon: const Icon(Icons.tune),
-          label: const Text('Calibrate'),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton.icon(
+            onPressed: (_isRunning && !_isSaving) ? _toggleRecording : null,
+            style: _isRecording
+                ? FilledButton.styleFrom(backgroundColor: Colors.red)
+                : null,
+            icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
+            label: Text(_isSaving
+                ? 'Saving…'
+                : (_isRecording ? 'Stop & Save' : 'Start Session')),
+          ),
         ),
-        FilledButton.icon(
-          onPressed: _isRunning ? _toggleRecording : null,
-          style: _isRecording
-              ? FilledButton.styleFrom(backgroundColor: Colors.red)
-              : null,
-          icon: Icon(_isRecording ? Icons.stop : Icons.fiber_manual_record),
-          label: Text(_isRecording ? 'Stop & Save' : 'Start Session'),
-        ),
-        OutlinedButton.icon(
-          onPressed: _isRunning ? () => _source.triggerContraction() : null,
-          icon: const Icon(Icons.fitness_center),
-          label: const Text('Sim. contraction'),
-        ),
-        OutlinedButton.icon(
-          onPressed: _isRunning ? _source.triggerSpike : null,
-          icon: const Icon(Icons.bolt),
-          label: const Text('Sim. spike'),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed:
+                    _isRunning ? () => _source.triggerContraction() : null,
+                icon: const Icon(Icons.fitness_center),
+                label: const Text('Sim. contraction'),
+              ),
+            ),
+            gap,
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _isRunning ? _source.triggerSpike : null,
+                icon: const Icon(Icons.bolt),
+                label: const Text('Sim. spike'),
+              ),
+            ),
+          ],
         ),
       ],
     );

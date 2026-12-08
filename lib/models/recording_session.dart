@@ -1,3 +1,5 @@
+import 'session_summary.dart';
+
 /// One saved recording (Section B4): metadata, detection parameters and the
 /// full signal.
 class RecordingSession {
@@ -36,6 +38,49 @@ class RecordingSession {
     required this.rmsUv,
     required this.isContraction,
   });
+
+  /// Rebuilds a full session from its stored summary and signal.
+  factory RecordingSession.fromSummary(
+    SessionSummary s, {
+    required List<double> timeSec,
+    required List<double> rawUv,
+    required List<double> rmsUv,
+    required List<bool> isContraction,
+  }) =>
+      RecordingSession(
+        id: s.id,
+        timestamp: s.timestamp,
+        subjectCode: s.subjectCode,
+        muscleAndSide: s.muscleAndSide,
+        sampleRateHz: s.sampleRateHz,
+        durationSec: s.durationSec,
+        contractionCount: s.contractionCount,
+        meanContractionDurationMs: s.meanContractionDurationMs,
+        mu0: s.mu0,
+        sigma0: s.sigma0,
+        hFactor: s.hFactor,
+        rmsWindowMs: s.rmsWindowMs,
+        timeSec: timeSec,
+        rawUv: rawUv,
+        rmsUv: rmsUv,
+        isContraction: isContraction,
+      );
+
+  SessionSummary get summary => SessionSummary(
+        id: id,
+        timestamp: timestamp,
+        subjectCode: subjectCode,
+        muscleAndSide: muscleAndSide,
+        sampleRateHz: sampleRateHz,
+        durationSec: durationSec,
+        contractionCount: contractionCount,
+        meanContractionDurationMs: meanContractionDurationMs,
+        mu0: mu0,
+        sigma0: sigma0,
+        hFactor: hFactor,
+        rmsWindowMs: rmsWindowMs,
+        sampleCount: timeSec.length,
+      );
 
   String toCsvString() {
     final StringBuffer sb = StringBuffer();

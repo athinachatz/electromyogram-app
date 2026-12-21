@@ -53,14 +53,30 @@ class _ScanPageState extends State<ScanPage> {
   Future<void> _startScan() async {
     setState(() => _error = null);
     try {
+      // Filters are OR-ed: a device matches by service UUID or by name.
+      // The name catches firmware that does not advertise the UUID; the
+      // list below then puts our device first (see _sorted).
       await FlutterBluePlus.startScan(
         withServices: <Guid>[Guid(EmgBleProtocol.serviceUuid)],
+        withNames: <String>[EmgBleProtocol.deviceName],
         timeout: const Duration(seconds: 15),
       );
     } catch (e) {
       if (mounted) setState(() => _error = 'Scan failed: $e');
     }
   }
+
+  static bool _isTeamDevice(ScanResult r) =>
+      r.device.advName == EmgBleProtocol.deviceName;
+
+  /// The service UUID is the one of the ESP32 BLE example, so other teams'
+  /// boards may match too: show ours (by name) first, then by signal.
+  List<ScanResult> get _sorted => List<ScanResult>.of(_results)
+    ..sort((a, b) {
+      final int byName =
+          (_isTeamDevice(b) ? 1 : 0) - (_isTeamDevice(a) ? 1 : 0);
+      return byName != 0 ? byName : b.rssi - a.rssi;
+    });
 
   Future<void> _connect(ScanResult r) async {
     await FlutterBluePlus.stopScan();
@@ -150,7 +166,8 @@ class _ScanPageState extends State<ScanPage> {
             Text(
               _isScanning
                   ? 'Searching for sEMG devices…'
-                  : 'Only devices running the sEMG firmware are listed.',
+                  : 'Looking for "${EmgBleProtocol.deviceName}". Devices with '
+                      'another name use the same UUID but are not ours.',
               style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 8),
@@ -166,10 +183,12 @@ class _ScanPageState extends State<ScanPage> {
                     )
                   : ListView(
                       children: [
-                        for (final ScanResult r in _results)
+                        for (final ScanResult r in _sorted)
                           Card(
                             child: ListTile(
-                              leading: const Icon(Icons.sensors),
+                              leading: Icon(_isTeamDevice(r)
+                                  ? Icons.sensors
+                                  : Icons.help_outline),
                               title: Text(r.device.advName.isNotEmpty
                                   ? r.device.advName
                                   : 'Unnamed sEMG device'),

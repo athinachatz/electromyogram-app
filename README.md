@@ -1,10 +1,171 @@
-# Electromyogram app
+# sEMG app: portable electromyograph with a smartphone app
 
-This app is recesining real time data from 
+Android app (Flutter) for **Part B** of the project *«Φορητός Ηλεκτρομυογράφος με
+Εφαρμογή Smartphone»* (Βιοϊατρική Τεχνολογία, ECE AUTh, 2026-27).
 
-There 
+The app receives surface EMG (sEMG) in real time over Bluetooth Low Energy from
+the team's ESP32-based acquisition board (Part A). It:
 
-We made a simulaion of the signal to test the app's functionality. 
+- plots the signal and its RMS envelope;
+- detects muscle contractions with a calibrated, hysteresis-based threshold;
+- saves measurement sessions on the phone and exports them as CSV.
+
+A built-in **simulator** produces a realistic sEMG signal, so the whole app can
+also be used and tested without hardware.
+
+## Contents
+
+- [Features](#features)
+- [Building and running](#building-and-running)
+- [Using the app](#using-the-app)
+- [Safety and privacy](#safety-and-privacy)
+- [Project structure](#project-structure)
+- [BLE protocol (team ESP32 firmware, Part A)](#ble-protocol-team-esp32-firmware-part-a)
+- [Signal sources](#signal-sources)
+- [Part B2: real-time display and RMS envelope](#part-b2-real-time-display-and-rms-envelope)
+- [Tests](#tests)
+
+## Features
+
+| Part | What the app does |
+|---|---|
+| **B1** Connection | Scans for the device (`AUTH_EMG_Team`) and connects to it. Shows the link status (streaming / reconnecting / disconnected) and the number of lost samples. Reconnects automatically (up to 10 attempts, 2 s apart). |
+| **B2** Display | 5 s scrolling plot in µV at the electrodes, plus an RMS envelope with an adjustable window (50–250 ms). Up to 50 updates/s. Downsampling is used for display only. |
+| **B3** Detection | 4 s rest calibration (μ₀, σ₀). Hysteresis thresholds T_on = μ₀ + hσ₀ and T_off = μ₀ + 0.7hσ₀, with adjustable h (1–6). Minimum contraction duration 50 ms. For each contraction: start, duration, peak RMS, mean RMS. Markers on the plot, a counter and vibration. |
+| **B4** Sessions | Records up to 2 min per session with subject code, muscle/side, duration, contraction count, mean contraction duration and the full signal. Session list, CSV export, data stored only on the phone. |
+
+## Building and running
+
+### Requirements
+
+- **Flutter** 3.50 or newer (Dart 3.14), on the `PATH`.
+- **Android SDK** with platform 36 and **NDK 28.2** (install from Android Studio →
+  SDK Manager, or `sdkmanager "ndk;28.2.13676358"`).
+- An Android phone with **Bluetooth LE**, or the Android emulator. The emulator
+  has no Bluetooth, so only the simulator works there.
+
+Check the setup with:
+
+```powershell
+flutter doctor
+```
+
+### Run on a phone
+
+1. On the phone: *Settings → About phone*, tap **Build number** 7 times, then in
+   *Developer options* turn on **USB debugging**.
+2. Connect the phone with a USB data cable and accept the "Allow USB debugging"
+   prompt.
+3. In the project folder:
+
+   ```powershell
+   flutter pub get
+   ```
+
+   ```powershell
+   flutter devices
+   ```
+
+   ```powershell
+   flutter run
+   ```
+
+### Build the APK
+
+```powershell
+flutter build apk --release
+```
+
+The APK is written to `build/app/outputs/flutter-apk/app-release.apk`. It can be
+copied to a phone and installed directly. Android asks to allow installs from
+unknown sources. The release build is signed with the debug key, which is fine
+for installing on a phone but not for publishing on Google Play.
+
+## Using the app
+
+1. **Connect.** Tap the Bluetooth icon in the app bar, then tap
+   **AUTH_EMG_Team** in the list. The first time, Android asks for the
+   *Nearby devices* permission. Without a device, the app runs on the
+   simulator. Use the **Sim. contraction** and **Sim. spike** buttons to generate events.
+2. **Calibrate.** With the muscle **relaxed**, tap **Calibrate** and wait 4 s.
+   The thresholds appear on the RMS plot. Calibrate again after any change of
+   subject, electrode placement, device or RMS window.
+3. **Adjust.** Set **h** (sensitivity) and the **RMS window**. Changing the
+   window discards the calibration.
+4. **Record.** Enter the subject **code** (not a name) and the muscle/side, then
+   start recording. The RMS window slider is locked while recording.
+5. **Review and export.** Open the session list to see saved sessions and
+   export them as CSV.
+
+## Safety and privacy
+
+- When electrodes are on a person, the ESP32 board must run **only on battery**.
+  Never connect it by USB to a mains-powered computer at the same time.
+- Subjects are identified only by a **code** (e.g. `SUB-01`), never by name.
+- All data stays **on the phone**, in the app's private storage. Android backup
+  is disabled (`allowBackup="false"`), so it is not uploaded to the cloud. Data
+  leaves the phone only when the user exports a CSV.
+
+## Project structure
+
+```
+lib/
+├── main.dart, app.dart          entry point and app theme
+├── signal/
+│   ├── emg_source.dart          interface of every signal source
+│   └── simulated_emg_source.dart  built-in sEMG simulator
+├── ble/
+│   ├── ble_protocol.dart        packet format, gain, µV conversion, lost-packet and DC tracking
+│   └── ble_emg_source.dart      BLE connection, streaming, auto-reconnect   (B1)
+├── dsp/
+│   ├── rms.dart                 running RMS envelope                         (B2)
+│   └── contraction_detector.dart  calibration, hysteresis, min duration      (B3)
+├── models/                      contraction, session and summary data classes
+├── storage/
+│   ├── session_repository.dart  saves sessions on the phone                  (B4)
+│   └── csv_exporter.dart        CSV export                                   (B4)
+└── ui/
+    ├── home_page.dart           main screen: processing loop, controls, status
+    ├── scan_page.dart           device scan and connection                   (B1)
+    ├── history_sheet.dart       list of saved sessions                       (B4)
+    └── widgets/                 EMG and RMS charts, contraction list, chart helpers
+test/                            unit tests (DSP, BLE protocol, storage)
+```
+
+## BLE protocol (team ESP32 firmware, Part A)
+
+The app talks to the firmware that the team flashed on the ESP32.
+Everything about the protocol is in `lib/ble/ble_protocol.dart`.
+
+| Field | Value |
+|---|---|
+| Device name | `AUTH_EMG_Team` |
+| Service UUID | `4fafc201-1fb5-459e-8fcc-c5c9c331914b` |
+| Characteristic (NOTIFY) | `beb5483e-36e1-4688-b7f5-ea07361b26a8` (CCCD 0x2902) |
+| Packet | 44 bytes, little-endian: `uint32` counter + 20 × `uint16` voltage at the ADC pin in mV |
+| Sampling | 1000 Hz hardware timer, i.e. 20 samples per packet and 50 packets/s, **only while a phone is connected** |
+| ADC | `analogReadMilliVolts()`, 11 dB attenuation (≈ 0–3.1 V), factory-calibrated |
+| Total analog gain | 546 |
+| MTU | the app requests 247; at least 47 is required for a 44-byte packet |
+
+The device sends no configuration, so the sampling rate and the gain are
+constants in `EmgDeviceConfig.team`. **If the hardware changes, update them
+there.**
+
+The firmware restarts the packet counter at 0 on every connection. After an
+automatic reconnection the app therefore resets its sequence tracking
+(`SequenceTracker.reset()`). The device does not sample while disconnected, so
+the time spent disconnected does not appear in the signal: the time axis just
+continues.
+
+The service and characteristic UUIDs are those of the ESP32 Arduino
+`BLE_server` example, which many projects reuse. The scan page therefore
+matches devices by UUID **or** by name. It lists `AUTH_EMG_Team` first and
+marks devices with any other name with a "?" icon.
+
+Packets that are lost (detected from gaps in the counter) are replaced by
+zeros, so the time axis stays correct. Their number is shown in the
+status card.
 
 ## Signal sources
 
@@ -186,18 +347,25 @@ All sources deliver **µV at the electrodes**, so the plots never show
 ADC counts or the voltage at the ADC pin:
 
 - **Simulator:** generates µV directly.
-- **ESP32 (BLE):** the device sends the ADC input voltage in mV. The app converts
-  it with the gain and offset that the device reports in its config
-  characteristic (`EmgDeviceConfig.mvToUv`):
+- **ESP32 (BLE):** the device sends the **voltage at the ADC pin in mV**. The
+  firmware reads it with `analogReadMilliVolts()`, which applies the ESP32's
+  factory (eFuse) calibration and corrects the ADC's non-linearity. The app
+  converts it with `EmgDeviceConfig.mvToUv` in `lib/ble/ble_protocol.dart`:
 
   ```
-  µV_electrodes = (mV_ADC − offset) × 1000 / gain
+  µV_electrodes = (mV_ADC − DC bias) × 1000 / 546
   ```
 
-  The real DC offset differs from the nominal one (component tolerances, electrode
-  polarisation), so `DcTracker` follows it with an exponential moving average
-  (τ = 2 s). This works as a high-pass filter at about 0.08 Hz, far below the
-  sEMG band (≈ 20–450 Hz). Without it, any DC error would be added to the RMS.
+  546 is the total gain of the analog front end (Part A), from the electrodes
+  to the ADC pin. The device reports whole millivolts, so the resolution is
+  1 mV / 546 ≈ 1.8 µV at the electrodes.
+
+  The DC bias of the analog stage is not sent by the device and differs from its
+  nominal value (component tolerances, electrode polarisation). `DcTracker`
+  therefore follows it with an exponential moving average (τ = 2 s), starting
+  from the first sample. This works as a high-pass filter at about 0.08 Hz, far
+  below the sEMG band (≈ 20–450 Hz). Without it, any DC error would be added to
+  the RMS.
 
 ### 2. The 5 s scrolling window
 
@@ -297,16 +465,6 @@ would lag behind the signal.
 - The RMS costs O(1) per sample, so the processing load does not grow with the
   window length.
 
-### Tests
-
-`test/dsp_test.dart`, group `RunningRms`:
-
-- a constant signal gives RMS = |value|;
-- a sine of amplitude A gives A/√2 at every sample once the window is full;
-- only the last N samples count;
-- partial window before N samples; reset;
-- no accumulated error after 200,000 samples with 10⁵ µV spikes.
-
 ### Known limitations
 
 - **The frame rate has not been measured on a phone.** The design targets 50
@@ -314,3 +472,22 @@ would lag behind the signal.
   DevTools performance overlay).
 - `fl_chart` redraws the whole chart on every update. That is fine at about 600 points,
   but it would not scale to drawing all 5000 samples.
+
+## Tests
+
+```powershell
+flutter test
+```
+
+```powershell
+flutter analyze
+```
+
+| File | What it checks |
+|---|---|
+| `test/dsp_test.dart` | `RunningRms` (constant signal, sine → A/√2, window length, no accumulated rounding error) and `ContractionDetector` (calibration, thresholds, minimum duration, hysteresis, counting, invalidating the calibration) |
+| `test/ble_protocol_test.dart` | packet decoding, mV → µV with gain 546, lost-packet counting with 32-bit wrap-around, DC tracking |
+| `test/session_repository_test.dart` | saving, loading, listing and deleting sessions; corrupt or truncated files |
+
+The BLE link itself (scan, connect, reconnect) cannot be unit-tested. It was
+checked by hand with a phone and the team's ESP32.

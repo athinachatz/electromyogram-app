@@ -4,78 +4,53 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:emg_app/ble/ble_protocol.dart';
 
-/// Builds bytes exactly as the firmware's packed structs would.
-List<int> configBytes({
-  int version = 1,
-  int spp = 20,
-  int fs = 1000,
-  double gain = 1000,
-  double offsetMv = 1300,
-  int mode = 0,
-}) {
-  final ByteData d = ByteData(13)
-    ..setUint8(0, version)
-    ..setUint8(1, spp)
-    ..setUint16(2, fs, Endian.little)
-    ..setFloat32(4, gain, Endian.little)
-    ..setFloat32(8, offsetMv, Endian.little)
-    ..setUint8(12, mode);
-  return d.buffer.asUint8List();
-}
-
+/// Builds a notification exactly as the team's firmware sends it:
+/// uint32 counter + 20 × uint16 millivolts, little-endian.
 List<int> packetBytes(int seq, List<int> samples) {
-  final ByteData d = ByteData(2 + 2 * samples.length)
-    ..setUint16(0, seq, Endian.little);
+  final ByteData d = ByteData(4 + 2 * samples.length)
+    ..setUint32(0, seq, Endian.little);
   for (int i = 0; i < samples.length; i++) {
-    d.setUint16(2 + 2 * i, samples[i], Endian.little);
+    d.setUint16(4 + 2 * i, samples[i], Endian.little);
   }
   return d.buffer.asUint8List();
 }
 
 void main() {
-  group('EmgDeviceConfig', () {
-    test('parses the 13-byte config', () {
-      final c = EmgDeviceConfig.parse(configBytes(mode: 1));
-      expect(c.version, 1);
-      expect(c.samplesPerPacket, 20);
+  group('EmgDeviceConfig.team', () {
+    const EmgDeviceConfig c = EmgDeviceConfig.team;
+
+    test('matches the hardware: 1000 Hz, gain 546, 44-byte packets', () {
       expect(c.sampleRateHz, 1000);
-      expect(c.gain, 1000);
-      expect(c.offsetMv, 1300);
-      expect(c.isSynthetic, isFalse);
-      expect(c.packetLength, 42);
+      expect(c.gain, 546);
+      expect(EmgBleProtocol.packetLength, 44);
+      expect(EmgBleProtocol.minMtu, 47);
     });
 
-    test('mV to uV: gain 1000 means 1 mV at the ADC = 1 uV at electrodes', () {
-      final c = EmgDeviceConfig.parse(configBytes(gain: 1000));
-      expect(c.mvToUv(1300, 1300), 0.0);
-      expect(c.mvToUv(1800, 1300), 500.0);
-      expect(c.mvToUv(1000, 1300), -300.0);
+    test('mV at the ADC to µV at the electrodes uses gain 546', () {
+      expect(c.mvToUv(1650, 1650), 0.0);
+      // 546 mV more at the ADC pin = 1 mV = 1000 µV at the electrodes.
+      expect(c.mvToUv(1650 + 546, 1650), closeTo(1000.0, 1e-9));
+      expect(c.mvToUv(1650 - 54.6, 1650), closeTo(-100.0, 1e-9));
     });
 
-    test('mV to uV with gain 500', () {
-      final c = EmgDeviceConfig.parse(configBytes(gain: 500));
-      expect(c.mvToUv(1400, 1300), 200.0);
-    });
-
-    test('rejects short, unknown-version and invalid configs', () {
-      expect(() => EmgDeviceConfig.parse([1, 2, 3]), throwsFormatException);
-      expect(() => EmgDeviceConfig.parse(configBytes(version: 2)),
-          throwsFormatException);
-      expect(() => EmgDeviceConfig.parse(configBytes(gain: 0)),
-          throwsFormatException);
+    test('1 mV resolution at the ADC is about 1.8 µV at the electrodes', () {
+      expect(c.mvToUv(1, 0), closeTo(1.832, 0.001));
     });
   });
 
   group('EmgPacket', () {
-    test('decodes seq and 20 little-endian samples', () {
-      final samples = List<int>.generate(20, (i) => 1000 + i * 37);
-      final p = EmgPacket.parse(packetBytes(0xBEEF, samples), 20);
-      expect(p.seq, 0xBEEF);
+    test('decodes the uint32 counter and 20 little-endian samples', () {
+      final samples = List<int>.generate(20, (i) => 150 + i * 150); // mV
+      final p = EmgPacket.parse(packetBytes(0xDEADBEEF, samples));
+      expect(p.seq, 0xDEADBEEF);
       expect(p.samplesMv, samples);
     });
 
     test('rejects a packet of the wrong length', () {
-      expect(() => EmgPacket.parse(List<int>.filled(23, 0), 20),
+      expect(() => EmgPacket.parse(List<int>.filled(42, 0)),
+          throwsFormatException);
+      // 20 bytes = what arrives when the MTU stayed at the default 23.
+      expect(() => EmgPacket.parse(List<int>.filled(20, 0)),
           throwsFormatException);
     });
   });
@@ -96,10 +71,10 @@ void main() {
       expect(t.lostPackets, 3);
     });
 
-    test('handles the 16-bit wrap-around', () {
+    test('handles the 32-bit wrap-around', () {
       final t = SequenceTracker();
-      t.gapBefore(65534);
-      expect(t.gapBefore(65535), 0);
+      t.gapBefore(0xFFFFFFFE);
+      expect(t.gapBefore(0xFFFFFFFF), 0);
       expect(t.gapBefore(0), 0);
       expect(t.gapBefore(2), 1);
     });
@@ -113,13 +88,19 @@ void main() {
   });
 
   group('DcTracker', () {
+    test('starts at the first sample', () {
+      final dc = DcTracker(sampleRateHz: 1000);
+      expect(dc.value, isNull);
+      expect(dc.update(1700), 1700);
+    });
+
     test('converges to the true DC level and ignores a zero-mean signal', () {
-      final dc = DcTracker(initial: 1300, sampleRateHz: 1000);
-      // True level 1350 mV with a +-200 mV square wave on top, 20 s.
+      final dc = DcTracker(sampleRateHz: 1000)..update(1300);
+      // True level 1650 mV with a +-200 mV square wave on top, 20 s.
       for (int i = 0; i < 20000; i++) {
-        dc.update(1350.0 + ((i ~/ 5).isEven ? 200 : -200));
+        dc.update(1650.0 + ((i ~/ 5).isEven ? 200 : -200));
       }
-      expect(dc.value, closeTo(1350, 5));
+      expect(dc.value, closeTo(1650, 5));
     });
   });
 }

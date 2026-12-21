@@ -11,16 +11,14 @@ enum BleLinkState { connected, reconnecting, disconnected }
 /// sEMG samples streamed from the ESP32 over BLE (Section B1).
 ///
 /// Use [BleEmgSource.connect] to create one: it connects, discovers the
-/// service, reads the device config and returns a ready source. Samples are
-/// converted to microvolts at the electrodes with the device's gain and a
-/// tracked DC offset, and lost packets are replaced by zeros so the time
-/// axis stays correct.
+/// service and returns a ready source. The device's millivolts are converted
+/// to microvolts at the electrodes (see [EmgDeviceConfig]) after removing the
+/// tracked DC bias, and lost packets are replaced by zeros so the time axis
+/// stays correct.
 class BleEmgSource implements EmgSource {
-  BleEmgSource._(this.device, this.config, this._dataChar)
-      : _dc = DcTracker(
-          initial: config.offsetMv,
-          sampleRateHz: config.sampleRateHz,
-        );
+  BleEmgSource._(this.device, this._dataChar)
+      : config = EmgDeviceConfig.team,
+        _dc = DcTracker(sampleRateHz: EmgDeviceConfig.team.sampleRateHz);
 
   static const int _mtu = 247;
   static const Duration _connectTimeout = Duration(seconds: 15);
@@ -33,9 +31,8 @@ class BleEmgSource implements EmgSource {
       mtu: _mtu,
     );
     try {
-      final (EmgDeviceConfig config, BluetoothCharacteristic data) =
-          await _discover(device);
-      final BleEmgSource source = BleEmgSource._(device, config, data);
+      final BluetoothCharacteristic data = await _discover(device);
+      final BleEmgSource source = BleEmgSource._(device, data);
       source._watchConnection();
       return source;
     } catch (_) {
@@ -44,10 +41,10 @@ class BleEmgSource implements EmgSource {
     }
   }
 
-  /// Finds our service, reads the config, and returns the data
-  /// characteristic. Also asks Android for a short connection interval,
-  /// needed for 50 notifications per second.
-  static Future<(EmgDeviceConfig, BluetoothCharacteristic)> _discover(
+  /// Finds the service and returns the data characteristic. Also asks
+  /// Android for a short connection interval, needed for 50 notifications
+  /// per second, and checks that the MTU fits a whole 44-byte packet.
+  static Future<BluetoothCharacteristic> _discover(
       BluetoothDevice device) async {
     try {
       await device.requestConnectionPriority(
@@ -55,18 +52,20 @@ class BleEmgSource implements EmgSource {
     } catch (_) {
       // Not fatal: some phones refuse, streaming may still keep up.
     }
+    if (device.mtuNow < EmgBleProtocol.minMtu) {
+      throw StateError('MTU is ${device.mtuNow}, need at least '
+          '${EmgBleProtocol.minMtu} for ${EmgBleProtocol.packetLength}-byte packets.');
+    }
     final List<BluetoothService> services = await device.discoverServices();
     final BluetoothService service = services.firstWhere(
       (s) => s.uuid == Guid(EmgBleProtocol.serviceUuid),
       orElse: () => throw StateError('This device is not an sEMG sensor.'),
     );
-    BluetoothCharacteristic find(String uuid) => service.characteristics
-        .firstWhere((c) => c.uuid == Guid(uuid),
-            orElse: () => throw StateError('Missing characteristic $uuid.'));
-
-    final EmgDeviceConfig config =
-        EmgDeviceConfig.parse(await find(EmgBleProtocol.configUuid).read());
-    return (config, find(EmgBleProtocol.dataUuid));
+    return service.characteristics.firstWhere(
+      (c) => c.uuid == Guid(EmgBleProtocol.dataUuid),
+      orElse: () => throw StateError(
+          'Missing characteristic ${EmgBleProtocol.dataUuid}.'),
+    );
   }
 
   final BluetoothDevice device;
@@ -143,7 +142,7 @@ class BleEmgSource implements EmgSource {
     if (!_wantStreaming || _disposed) return;
     final EmgPacket packet;
     try {
-      packet = EmgPacket.parse(bytes, config.samplesPerPacket);
+      packet = EmgPacket.parse(bytes, samplesPerPacket: config.samplesPerPacket);
     } on FormatException catch (e) {
       debugPrint('BLE: dropped malformed packet: $e');
       return;
@@ -153,11 +152,13 @@ class BleEmgSource implements EmgSource {
     final List<double> out = <double>[
       // Lost packets: keep the time axis right with 0 uV (= baseline).
       ...List<double>.filled(missing * config.samplesPerPacket, 0.0),
-      for (final int mv in packet.samplesMv)
-        config.mvToUv(mv.toDouble(), _dc.update(mv.toDouble())),
+      for (final int mv in packet.samplesMv) _toUv(mv.toDouble()),
     ];
     _controller.add(out);
   }
+
+  /// mV at the ADC pin → remove DC bias → µV at the electrodes.
+  double _toUv(double mv) => config.mvToUv(mv, _dc.update(mv));
 
   /// Optional part of B1: reconnect automatically if the link drops.
   void _watchConnection() {
@@ -185,8 +186,12 @@ class BleEmgSource implements EmgSource {
             timeout: const Duration(seconds: 10),
             mtu: _mtu,
           );
-          final (_, BluetoothCharacteristic data) = await _discover(device);
-          _dataChar = data;
+          _dataChar = await _discover(device);
+          // The firmware restarts its packet counter at 0 on every
+          // connection, so the old count must not be compared with it.
+          // (It also samples only while connected: the time spent
+          // disconnected is not in the signal.)
+          _seq.reset();
           if (_wantStreaming) await _subscribe();
           linkState.value = BleLinkState.connected;
           return;

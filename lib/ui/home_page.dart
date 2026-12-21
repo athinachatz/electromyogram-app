@@ -179,8 +179,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
     _switchSource(source);
     _showMessage(
       'Connected to ${source.name} '
-      '(${source.config.sampleRateHz} Hz, gain ${source.config.gain.toStringAsFixed(0)}'
-      '${source.config.isSynthetic ? ', test signal' : ''}). Calibrate before detecting.',
+      '(${source.config.sampleRateHz} Hz, gain ${source.config.gain.toStringAsFixed(0)}). '
+      'Calibrate before detecting.',
     );
   }
 

@@ -4,14 +4,17 @@ import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../ble/ble_emg_source.dart';
 import '../dsp/contraction_detector.dart';
 import '../dsp/rms.dart';
 import '../models/recording_session.dart';
 import '../models/session_summary.dart';
+import '../signal/emg_source.dart';
 import '../signal/simulated_emg_source.dart';
 import '../storage/csv_exporter.dart';
 import '../storage/session_repository.dart';
 import 'history_sheet.dart';
+import 'scan_page.dart';
 import 'widgets/contraction_list.dart';
 import 'widgets/emg_chart.dart';
 import 'widgets/envelope_chart.dart';
@@ -24,12 +27,16 @@ class EmgHomePage extends StatefulWidget {
 }
 
 class _EmgHomePageState extends State<EmgHomePage> {
-  static const int sampleRateHz = 1000;
   static const double windowSeconds = 5.0;
-  static final int maxPlotSamples = (sampleRateHz * windowSeconds).toInt();
-  static const int maxRecordedSamples = 120 * sampleRateHz; // up to 2 min/session
-  static const int calibrationDurationSamples = 4 * sampleRateHz;
+  static const int maxRecordedSeconds = 120; // up to 2 min/session
+  static const int calibrationSeconds = 4;
   static const double minContractionDurationMs = 50.0;
+
+  /// Comes from the active source: 1000 Hz for the simulator, whatever the
+  /// device reports in its config for BLE.
+  int get sampleRateHz => _source.sampleRateHz;
+  int get maxPlotSamples => (sampleRateHz * windowSeconds).toInt();
+  int get maxRecordedSamples => maxRecordedSeconds * sampleRateHz;
 
   // Rolling plot buffers (5s)
   final List<double> _plotRawUv = <double>[];
@@ -49,14 +56,17 @@ class _EmgHomePageState extends State<EmgHomePage> {
   final List<SessionSummary> _sessions = <SessionSummary>[];
   bool _isSaving = false;
 
-  // Signal source and detection
-  final SimulatedEmgSource _source =
-      SimulatedEmgSource(sampleRateHz: sampleRateHz);
+  // Signal source (simulator or BLE device) and detection
+  EmgSource _source = SimulatedEmgSource(sampleRateHz: 1000);
   StreamSubscription<List<double>>? _subscription;
-  final ContractionDetector _detector = ContractionDetector(
-    calibrationDurationSamples: calibrationDurationSamples,
-    minContractionDurationMs: minContractionDurationMs,
-  );
+  late ContractionDetector _detector = _newDetector(hFactor: 3.0);
+
+  ContractionDetector _newDetector({required double hFactor}) =>
+      ContractionDetector(
+        calibrationDurationSamples: calibrationSeconds * sampleRateHz,
+        minContractionDurationMs: minContractionDurationMs,
+        hFactor: hFactor,
+      );
 
   bool _isRunning = true;
 
@@ -87,6 +97,78 @@ class _EmgHomePageState extends State<EmgHomePage> {
     _loadSessions();
   }
 
+  // ---------------------------------------------------------------------------
+  // Signal source switching (B1)
+  // ---------------------------------------------------------------------------
+
+  /// Replaces the active source. Plot, time axis and calibration restart,
+  /// because thresholds from one source do not apply to another.
+  void _switchSource(EmgSource next) {
+    _subscription?.cancel();
+    final EmgSource old = _source;
+    if (old is BleEmgSource) old.linkState.removeListener(_onLinkStateChanged);
+    old.dispose();
+
+    setState(() {
+      _source = next;
+      _plotRawUv.clear();
+      _plotRmsUv.clear();
+      _plotTimeSec.clear();
+      _sampleCounter = 0;
+      _detector = _newDetector(hFactor: _detector.hFactor);
+    });
+
+    if (next is BleEmgSource) next.linkState.addListener(_onLinkStateChanged);
+    _subscription = next.samplesUv.listen(_onSamples);
+    if (_isRunning) next.start();
+  }
+
+  void _onLinkStateChanged() {
+    final EmgSource s = _source;
+    if (s is! BleEmgSource || !mounted) return;
+    if (s.linkState.value == BleLinkState.disconnected) {
+      _showMessage('Lost the connection to ${s.name}.');
+    }
+    setState(() {});
+  }
+
+  Future<void> _connectDevice() async {
+    final BleEmgSource? source = await Navigator.of(context).push(
+      MaterialPageRoute<BleEmgSource>(builder: (_) => const ScanPage()),
+    );
+    if (source == null || !mounted) return;
+    _switchSource(source);
+    _showMessage(
+      'Connected to ${source.name} '
+      '(${source.config.sampleRateHz} Hz, gain ${source.config.gain.toStringAsFixed(0)}'
+      '${source.config.isSynthetic ? ', test signal' : ''}). Calibrate before detecting.',
+    );
+  }
+
+  Future<void> _disconnectDevice() async {
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('Disconnect device?'),
+        content: Text('Disconnect from ${_source.name} and switch back to '
+            'the simulator?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dctx).pop(true),
+            child: const Text('Disconnect'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true && mounted) {
+      _switchSource(SimulatedEmgSource(sampleRateHz: 1000));
+    }
+  }
+
   Future<void> _loadSessions() async {
     try {
       final List<SessionSummary> saved = await _repository.listSummaries();
@@ -109,6 +191,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
   @override
   void dispose() {
     _subscription?.cancel();
+    final EmgSource s = _source;
+    if (s is BleEmgSource) s.linkState.removeListener(_onLinkStateChanged);
     _source.dispose();
     _subjectCodeController.dispose();
     super.dispose();
@@ -307,6 +391,20 @@ class _EmgHomePageState extends State<EmgHomePage> {
       appBar: AppBar(
         title: const Text('sEMG Monitor'),
         actions: [
+          // B1: connect to / disconnect from the sEMG device. Disabled while
+          // recording so that one session never mixes two sources.
+          if (_source is BleEmgSource)
+            IconButton(
+              tooltip: 'Disconnect device',
+              onPressed: _isRecording ? null : _disconnectDevice,
+              icon: const Icon(Icons.bluetooth_connected),
+            )
+          else
+            IconButton(
+              tooltip: 'Connect device',
+              onPressed: _isRecording ? null : _connectDevice,
+              icon: const Icon(Icons.bluetooth_searching),
+            ),
           IconButton(
             tooltip: 'Session history',
             onPressed: _openHistorySheet,
@@ -372,6 +470,26 @@ class _EmgHomePageState extends State<EmgHomePage> {
 
   Widget _buildStatusCard(ThemeData theme) {
     final bool active = _detector.isContractionActive;
+    final EmgSource src = _source;
+    final BleEmgSource? ble = src is BleEmgSource ? src : null;
+
+    // B1: connection status indicator.
+    final String linkText;
+    final Color linkColor;
+    switch (ble?.linkState.value) {
+      case BleLinkState.reconnecting:
+        linkText = 'reconnecting…';
+        linkColor = Colors.orange;
+      case BleLinkState.disconnected:
+        linkText = 'disconnected';
+        linkColor = Colors.red;
+      case BleLinkState.connected:
+      case null:
+        linkText = _isRunning
+            ? (ble == null ? 'streaming' : 'connected, streaming')
+            : 'paused';
+        linkColor = _isRunning ? Colors.green : Colors.grey;
+    }
     final double? mu0 = _detector.mu0;
     final double? sigma0 = _detector.sigma0;
 
@@ -414,12 +532,15 @@ class _EmgHomePageState extends State<EmgHomePage> {
                       Icon(
                         Icons.sensors,
                         size: 16,
-                        color: _isRunning ? Colors.green : Colors.grey,
+                        color: linkColor,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        '${_source.name} • ${_isRunning ? 'streaming' : 'paused'}',
-                        style: theme.textTheme.labelMedium,
+                      Flexible(
+                        child: Text(
+                          '${_source.name} • $linkText',
+                          style: theme.textTheme.labelMedium,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       if (_isRecording) ...[
                         const SizedBox(width: 8),
@@ -433,6 +554,14 @@ class _EmgHomePageState extends State<EmgHomePage> {
                       ],
                     ],
                   ),
+                  if (ble != null && ble.lostSamples > 0)
+                    Text(
+                      'Lost packets: ${ble.lostSamples} samples '
+                      '(${(ble.lostSamples / sampleRateHz).toStringAsFixed(2)} s, '
+                      'filled with 0 µV)',
+                      style: theme.textTheme.labelSmall
+                          ?.copyWith(color: Colors.orange.shade800),
+                    ),
                   const SizedBox(height: 6),
                   calibrationInfo,
                 ],
@@ -475,6 +604,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
   /// changes, e.g. "Start Session" -> "Stop & Save" during an experiment.
   Widget _buildControls() {
     const Widget gap = SizedBox(width: 8);
+    final EmgSource src = _source;
+    final SimulatedEmgSource? sim = src is SimulatedEmgSource ? src : null;
     return Column(
       children: [
         Row(
@@ -512,27 +643,29 @@ class _EmgHomePageState extends State<EmgHomePage> {
                 : (_isRecording ? 'Stop & Save' : 'Start Session')),
           ),
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed:
-                    _isRunning ? () => _source.triggerContraction() : null,
-                icon: const Icon(Icons.fitness_center),
-                label: const Text('Sim. contraction'),
+        if (sim != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed:
+                      _isRunning ? () => sim.triggerContraction() : null,
+                  icon: const Icon(Icons.fitness_center),
+                  label: const Text('Sim. contraction'),
+                ),
               ),
-            ),
-            gap,
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _isRunning ? _source.triggerSpike : null,
-                icon: const Icon(Icons.bolt),
-                label: const Text('Sim. spike'),
+              gap,
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _isRunning ? sim.triggerSpike : null,
+                  icon: const Icon(Icons.bolt),
+                  label: const Text('Sim. spike'),
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
+        ],
       ],
     );
   }

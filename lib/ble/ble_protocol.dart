@@ -35,7 +35,7 @@ class EmgDeviceConfig {
 
   /// Values of the team's hardware (Part A).
   static const EmgDeviceConfig team = EmgDeviceConfig(
-    sampleRateHz: 1000,
+    sampleRateHz: 2000,
     samplesPerPacket: EmgBleProtocol.samplesPerPacket,
     gain: 546, // total gain from the electrodes to the ADC pin
   );

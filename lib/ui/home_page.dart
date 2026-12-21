@@ -89,6 +89,42 @@ class _EmgHomePageState extends State<EmgHomePage> {
   // Adjustable detection parameters (h lives in the detector)
   int _rmsWindowMs = 100;
 
+  /// Running RMS over every incoming sample (O(1) per sample).
+  late RunningRms _rms = RunningRms(_rmsWindowSamples);
+
+  /// True when the calibration was discarded because the RMS window changed,
+  /// so the status card can say why a new calibration is needed.
+  bool _needsRecalibration = false;
+
+  /// Changes the RMS window. Locked while recording, so a whole session uses
+  /// one window, the one stored with it.
+  ///
+  /// μ₀ and σ₀ describe the envelope of the window used during calibration.
+  /// A different window gives a different envelope (a shorter window is
+  /// noisier, so σ₀ grows), so the old thresholds would be wrong: the
+  /// calibration is discarded and the user is asked to calibrate again.
+  void _setRmsWindowMs(int ms) {
+    if (_isRecording || ms == _rmsWindowMs) return;
+    final bool hadCalibration =
+        _detector.isCalibrated || _detector.isCalibrating;
+    setState(() {
+      _rmsWindowMs = ms;
+      // Refill the new window from the most recent raw samples, so the
+      // envelope continues smoothly instead of restarting from zero.
+      final int n = _rmsWindowSamples;
+      _rms = RunningRms(n)
+        ..addAll(_plotRawUv.skip(max(0, _plotRawUv.length - n)));
+      if (hadCalibration) {
+        _detector.invalidateCalibration();
+        _needsRecalibration = true;
+      }
+    });
+    // Shown once: while dragging, later changes find no calibration left.
+    if (hadCalibration) {
+      _showMessage('RMS window changed — calibrate again.');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -116,6 +152,9 @@ class _EmgHomePageState extends State<EmgHomePage> {
       _plotTimeSec.clear();
       _sampleCounter = 0;
       _detector = _newDetector(hFactor: _detector.hFactor);
+      _needsRecalibration = false;
+      // New source, possibly a different fs: rebuild the RMS window.
+      _rms = RunningRms(_rmsWindowSamples);
     });
 
     if (next is BleEmgSource) next.linkState.addListener(_onLinkStateChanged);
@@ -208,7 +247,6 @@ class _EmgHomePageState extends State<EmgHomePage> {
   void _onSamples(List<double> batch) {
     if (!_isRunning || !mounted) return;
 
-    final int winSamples = _rmsWindowSamples;
     final int contractionsBefore = _detector.contractions.length;
 
     for (final double rawUv in batch) {
@@ -217,7 +255,7 @@ class _EmgHomePageState extends State<EmgHomePage> {
 
       _plotRawUv.add(rawUv);
       _plotTimeSec.add(tSec);
-      final double rmsUv = computeRmsAtEnd(_plotRawUv, winSamples);
+      final double rmsUv = _rms.add(rawUv);
       _plotRmsUv.add(rmsUv);
 
       final bool active = _detector.processSample(tSec, rmsUv);
@@ -268,6 +306,7 @@ class _EmgHomePageState extends State<EmgHomePage> {
   void _startCalibration() {
     setState(() {
       _detector.startCalibration();
+      _needsRecalibration = false;
     });
   }
 
@@ -512,7 +551,10 @@ class _EmgHomePageState extends State<EmgHomePage> {
       );
     } else {
       calibrationInfo = Text(
-        'Not calibrated — press "Calibrate" and relax for 4 s.',
+        _needsRecalibration
+            ? 'RMS window changed to $_rmsWindowMs ms — press "Calibrate" '
+                'and relax for 4 s to compute new thresholds.'
+            : 'Not calibrated — press "Calibrate" and relax for 4 s.',
         style: theme.textTheme.bodySmall
             ?.copyWith(color: theme.colorScheme.error),
       );
@@ -707,10 +749,15 @@ class _EmgHomePageState extends State<EmgHomePage> {
                 max: 250,
                 divisions: 20,
                 label: '$_rmsWindowMs ms',
-                onChanged: (double v) =>
-                    setState(() => _rmsWindowMs = v.round()),
+                // Locked while recording, so a session uses one RMS window
+                // (the one saved with it). null greys the slider out.
+                onChanged: _isRecording
+                    ? null
+                    : (double v) => _setRmsWindowMs(v.round()),
               ),
             ),
+            if (_isRecording)
+              const Icon(Icons.lock_outline, size: 18),
           ],
         ),
       ],

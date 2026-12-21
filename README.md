@@ -140,3 +140,177 @@ simulator a convenient ground truth for testing detection.
   and the simulated time runs slightly slower than the wall clock. The time axis
   is still consistent, because the app counts samples instead of reading the clock.
 - The 50 Hz phase is not reset on `start()`, which has no visible effect.
+
+## Part B2: real-time display and RMS envelope
+
+B2 asks for:
+
+1. a scrolling plot of the last ~5 s, in **voltage at the electrodes** (µV);
+2. an **RMS envelope** with a window of **50–250 ms**;
+3. at least **20 fps**. Downsampling is allowed **for display only**: processing must
+   use every sample.
+
+| Requirement | Where it is implemented |
+|---|---|
+| µV at the electrodes | the signal sources (see *Signal sources* above), `lib/ble/ble_protocol.dart` |
+| 5 s scrolling window | `lib/ui/home_page.dart` (`_onSamples`, `build`) |
+| RMS envelope | `lib/dsp/rms.dart` (`RunningRms`) |
+| RMS window slider 50–250 ms | `lib/ui/home_page.dart` (`_setRmsWindowMs`, parameters card) |
+| Plots | `lib/ui/widgets/emg_chart.dart`, `lib/ui/widgets/envelope_chart.dart` |
+| Display-only downsampling | `lib/ui/widgets/chart_utils.dart` (`decimateMinMax`) |
+
+### Data flow
+
+```
+EmgSource                      batches of 20 samples every 20 ms, in µV
+   │
+   ▼
+_onSamples(batch)              lib/ui/home_page.dart, for EVERY sample:
+   ├─ t = sampleIndex / fs          time from the sample count
+   ├─ add to the 5 s plot buffers   raw µV, time
+   ├─ rms = _rms.add(x)             RMS envelope            (B2)
+   ├─ _detector.processSample(t, rms)  contraction detection (B3)
+   └─ append to the recording       if a session is running (B4)
+   │
+   ├─ trim the plot buffers to the last 5 s
+   ▼
+setState()                     one repaint per batch (≈ 50 per second)
+   │
+   ▼
+EmgChart / EnvelopeChart       downsample to ≈ 600 points and draw
+```
+
+### 1. Voltage at the electrodes
+
+All sources deliver **µV at the electrodes**, so the plots never show
+ADC counts or the voltage at the ADC pin:
+
+- **Simulator:** generates µV directly.
+- **ESP32 (BLE):** the device sends the ADC input voltage in mV. The app converts
+  it with the gain and offset that the device reports in its config
+  characteristic (`EmgDeviceConfig.mvToUv`):
+
+  ```
+  µV_electrodes = (mV_ADC − offset) × 1000 / gain
+  ```
+
+  The real DC offset differs from the nominal one (component tolerances, electrode
+  polarisation), so `DcTracker` follows it with an exponential moving average
+  (τ = 2 s). This works as a high-pass filter at about 0.08 Hz, far below the
+  sEMG band (≈ 20–450 Hz). Without it, any DC error would be added to the RMS.
+
+### 2. The 5 s scrolling window
+
+- `windowSeconds = 5.0`. The plot buffers hold `fs × 5` samples (5000 at 1 kHz).
+  After each batch the oldest samples beyond this are removed.
+- **Time comes from the sample counter**, not from the phone's clock:
+  `t = _sampleCounter / sampleRateHz`. BLE packets arrive irregularly, but the
+  samples were taken exactly 1/fs apart, so the time axis stays exact.
+- The x-axis shows `[tEnd − 5 s, tEnd]`, where `tEnd` is the time of the newest
+  sample. During the first 5 s the axis stays fixed at 0–5 s and then starts
+  scrolling.
+
+### 3. RMS envelope
+
+```
+x_rms[n] = sqrt( (1/N) · Σ_{k=0}^{N−1} x²[n−k] ),     N = window_ms · fs / 1000
+```
+
+With a 100 ms window at 1000 Hz, N = 100 samples. Of the two options that B2
+allows (RMS, or rectification plus a 3–6 Hz low-pass), we use RMS.
+
+**Implementation: `RunningRms` (`lib/dsp/rms.dart`).** Summing N squares
+for every new sample would cost O(N) per sample: up to 250 multiplications ×
+1000 samples/s. Instead, `RunningRms` keeps:
+
+- the last N squares in a **ring buffer**, a fixed-size array where the newest
+  value overwrites the oldest, and
+- their **running sum**.
+
+For each new sample it adds the new square and subtracts the square that leaves
+the window. The cost is **O(1) per sample**, independent of the window length.
+
+Floating-point add/subtract slowly accumulates rounding error, so the sum is
+recomputed exactly once every N samples, when the ring wraps around. On average
+this is still O(1). Until the first N samples have arrived, the RMS is averaged
+over the samples available.
+
+**Window slider.** The window can be set from 50 to 250 ms in 10 ms steps.
+When it changes, a new `RunningRms` is created and immediately refilled from the
+most recent raw samples, so the envelope continues smoothly instead of restarting
+from zero. **The slider is locked while recording** (greyed out, with a lock
+icon): each saved session stores a single `rmsWindowMs`, which is needed for
+comparing RMS windows in part Γ.
+
+**Changing the window discards the calibration.** μ₀ and σ₀ describe the
+envelope produced by the window that was active during calibration. A different
+window gives a different envelope: a shorter one is noisier, so σ₀ grows. The
+old T_on and T_off would therefore be wrong. When the window changes, the app
+calls `ContractionDetector.invalidateCalibration()`, which also stops a
+calibration in progress. It then shows a message and asks for a new calibration in
+the status card ("RMS window changed to … ms — press Calibrate…"). Until then,
+no contractions are detected. This also clears the contraction list on screen;
+saved sessions are not affected.
+
+### 4. Processing uses every sample, display is downsampled
+
+The RMS and the detector run in `_onSamples` on **every** incoming sample. Only
+the plots are downsampled.
+
+`decimateMinMax` (`lib/ui/widgets/chart_utils.dart`) reduces the 5000 samples
+of the window to about 600 points:
+
+1. it splits the samples into 300 buckets of about 17 samples each;
+2. from each bucket it keeps the **minimum and the maximum**, in time order.
+
+Keeping the extremes means that short peaks stay visible. Simply keeping every
+8th sample could hide a 2–3 ms spike. `decimateMinMax` is called only inside the
+two chart widgets; its output is never used for processing.
+
+### 5. The plots
+
+Both use the `fl_chart` package.
+
+**`EmgChart`**: raw signal in µV.
+- Symmetric y-axis `±yLim`, with `yLim = niceCeil(max(100, 1.1 · max|x|))`, so the
+  minimum range is ±100 µV. `niceCeil` rounds up to 1, 2 or 5 × 10ᵏ, which gives
+  tidy limits (100, 200, 500, …).
+- Height 170 px, x-axis labels every 1 s.
+
+**`EnvelopeChart`**: RMS envelope in µV. It also shows the B3 information:
+- y-axis from 0 to `niceCeil(max(20, 1.15 · max))`, where the maximum also includes T_on,
+  so the threshold line is always visible;
+- **T_on** as a red dashed line and **T_off** as a green dashed line;
+- detected contractions as orange shaded bands;
+- height 150 px.
+
+In both charts `duration: Duration.zero` turns off fl_chart's built-in
+animation. Otherwise each frame would animate towards the next, and the plot
+would lag behind the signal.
+
+### 6. Frame rate (≥ 20 fps)
+
+- The sources deliver a batch every 20 ms. Each batch triggers one `setState()`,
+  so the plots are updated **up to 50 times per second**.
+- Each chart draws about 600 points instead of 5000, and there is no animation,
+  which keeps every frame cheap.
+- The RMS costs O(1) per sample, so the processing load does not grow with the
+  window length.
+
+### Tests
+
+`test/dsp_test.dart`, group `RunningRms`:
+
+- a constant signal gives RMS = |value|;
+- a sine of amplitude A gives A/√2 at every sample once the window is full;
+- only the last N samples count;
+- partial window before N samples; reset;
+- no accumulated error after 200,000 samples with 10⁵ µV spikes.
+
+### Known limitations
+
+- **The frame rate has not been measured on a phone.** The design targets 50
+  updates/s, but the report needs a measured value (e.g. with the Flutter
+  DevTools performance overlay).
+- `fl_chart` redraws the whole chart on every update. That is fine at about 600 points,
+  but it would not scale to drawing all 5000 samples.

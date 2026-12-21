@@ -68,6 +68,17 @@ class ContractionDetector {
     resetDetectionState();
   }
 
+  /// Discards μ₀ and σ₀ (and stops a calibration in progress). Used when the
+  /// RMS envelope changes, e.g. a new RMS window: the old statistics no longer
+  /// describe the new envelope, so the thresholds would be wrong.
+  void invalidateCalibration() {
+    _isCalibrating = false;
+    _calibrationRmsValues.clear();
+    _mu0 = null;
+    _sigma0 = null;
+    resetDetectionState();
+  }
+
   void resetDetectionState() {
     _aboveTon = false;
     _candidateStartSec = null;

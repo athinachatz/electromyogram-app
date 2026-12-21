@@ -3,12 +3,6 @@ import 'dart:math';
 
 import 'emg_source.dart';
 
-/// Synthetic sEMG for developing and demoing the app without the hardware.
-///
-/// Background: 50 Hz mains interference + broadband noise.
-/// Contraction: a noise-like burst (sEMG is a stochastic signal) shaped by a
-/// trapezoidal envelope with 100 ms ramps.
-/// Spike: a ~20 ms high-amplitude artefact, e.g. a cable being touched.
 class SimulatedEmgSource implements EmgSource {
   SimulatedEmgSource({this.sampleRateHz = 1000, Random? rng})
       : _rng = rng ?? Random();
@@ -33,8 +27,7 @@ class SimulatedEmgSource implements EmgSource {
   @override
   Stream<List<double>> get samplesUv => _controller.stream;
 
-  /// Starts a simulated contraction. Random duration (0.8–3 s) and amplitude
-  /// (150–500 uV) unless given.
+ 
   void triggerContraction({double? amplitudeUv, int? durationMs}) {
     final int ms = durationMs ?? (800 + _rng.nextInt(2200));
     _burstTotalSamples = max(1, (ms * sampleRateHz / 1000).round());
@@ -42,7 +35,7 @@ class SimulatedEmgSource implements EmgSource {
     _currentBurstAmpUv = amplitudeUv ?? (150.0 + _rng.nextDouble() * 350.0);
   }
 
-  /// Starts a short motion/cable artefact.
+
   void triggerSpike() {
     _spikeSamplesRemaining = max(1, (0.02 * sampleRateHz).round());
   }
@@ -87,8 +80,7 @@ class SimulatedEmgSource implements EmgSource {
           1.0 - (_burstSamplesRemaining / max(1, _burstTotalSamples));
       _burstSamplesRemaining--;
 
-      // Trapezoid: ramp up over the first 100 ms, plateau, ramp down over
-      // the last 100 ms.
+   
       final double rampFraction = min(0.5, 0.1 * sampleRateHz / _burstTotalSamples);
       final double envelope = min(
         1.0,
@@ -106,7 +98,7 @@ class SimulatedEmgSource implements EmgSource {
     return mainsNoise + gaussianNoise + burstSignal + spike;
   }
 
-  /// Standard normal sample (Box–Muller).
+
   double _gaussian() {
     final double u1 = max(1e-12, _rng.nextDouble());
     final double u2 = _rng.nextDouble();

@@ -6,27 +6,53 @@ import 'package:emg_app/dsp/contraction_detector.dart';
 import 'package:emg_app/dsp/rms.dart';
 
 void main() {
-  group('computeRmsAtEnd', () {
+  group('RunningRms', () {
     test('constant signal has RMS equal to its magnitude', () {
-      expect(computeRmsAtEnd(List<double>.filled(200, -3.0), 100), 3.0);
+      final RunningRms rms = RunningRms(100)
+        ..addAll(List<double>.filled(200, -3.0));
+      expect(rms.current, 3.0);
     });
 
-    test('sine of amplitude A has RMS A/sqrt(2)', () {
-      // 1000 Hz sampling, 50 Hz sine, 100 ms window = 5 full periods.
-      final List<double> x = List<double>.generate(
-        1000,
-        (int n) => 10.0 * sin(2 * pi * 50 * n / 1000),
-      );
-      expect(computeRmsAtEnd(x, 100), closeTo(10.0 / sqrt(2), 1e-9));
+    test('sine of amplitude A has RMS A/sqrt(2) at every sample', () {
+      // 1000 Hz sampling, 50 Hz sine, 100 ms window = 5 full periods,
+      // so once the window is full every output must be A/sqrt(2).
+      final RunningRms rms = RunningRms(100);
+      for (int n = 0; n < 3000; n++) {
+        final double out = rms.add(10.0 * sin(2 * pi * 50 * n / 1000));
+        if (n >= 99) expect(out, closeTo(10.0 / sqrt(2), 1e-9));
+      }
     });
 
     test('uses only the last N samples', () {
-      final List<double> x = <double>[...List<double>.filled(50, 100.0), ...List<double>.filled(50, 1.0)];
-      expect(computeRmsAtEnd(x, 50), 1.0);
+      final RunningRms rms = RunningRms(50)
+        ..addAll(List<double>.filled(50, 100.0))
+        ..addAll(List<double>.filled(50, 1.0));
+      expect(rms.current, closeTo(1.0, 1e-12));
     });
 
-    test('empty buffer gives 0', () {
-      expect(computeRmsAtEnd(<double>[], 100), 0.0);
+    test('averages over what it has before the window fills', () {
+      final RunningRms rms = RunningRms(100)..addAll(<double>[3, -3, 3]);
+      expect(rms.current, 3.0);
+    });
+
+    test('empty window gives 0, reset empties it', () {
+      expect(RunningRms(100).current, 0.0);
+      final RunningRms rms = RunningRms(10)..addAll(<double>[5, 5, 5]);
+      rms.reset();
+      expect(rms.current, 0.0);
+      expect(rms.add(2.0), 2.0);
+    });
+
+    test('no drift after a long run with large spikes', () {
+      final Random rng = Random(2);
+      final RunningRms rms = RunningRms(250);
+      for (int n = 0; n < 200000; n++) {
+        // Huge artifacts mixed with tiny noise stress the add/subtract.
+        rms.add(n % 997 == 0 ? 1e5 : rng.nextDouble() * 2 - 1);
+      }
+      // Once the spikes have left the window, the result must be exact.
+      rms.addAll(List<double>.filled(1000, 2.0));
+      expect(rms.current, closeTo(2.0, 1e-12));
     });
   });
 
@@ -114,6 +140,26 @@ void main() {
         t = feed(d, t, 400, 10.0);
       }
       expect(d.contractions.map((e) => e.index), <int>[1, 2, 3]);
+    });
+
+    test('invalidateCalibration discards thresholds and stops detecting', () {
+      final ContractionDetector d = calibrated();
+      d.invalidateCalibration();
+      expect(d.isCalibrated, isFalse);
+      expect(d.isCalibrating, isFalse);
+      expect(d.thresholdOn, isNull);
+      feed(d, 10.0, 500, 50.0);
+      expect(d.contractions, isEmpty);
+    });
+
+    test('invalidateCalibration also stops a calibration in progress', () {
+      final ContractionDetector d = ContractionDetector(
+        calibrationDurationSamples: 4 * fs,
+      )..startCalibration();
+      feed(d, 0.0, 1000, 10.0); // 1 s of the 4 s
+      d.invalidateCalibration();
+      feed(d, 1.0, 4000, 10.0);
+      expect(d.isCalibrated, isFalse);
     });
   });
 }

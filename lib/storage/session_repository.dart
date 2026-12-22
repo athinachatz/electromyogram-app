@@ -46,8 +46,8 @@ class SessionRepository {
   /// Writes [session] to disk and returns its summary.
   Future<SessionSummary> save(RecordingSession session) async {
     final SessionSummary summary = session.summary;
-    await _writeAtomic(await _file(session.id, 'bin'), encodeSignal(session));
-    await _writeAtomic(
+    await writeAtomic(await _file(session.id, 'bin'), encodeSignal(session));
+    await writeAtomic(
       await _file(session.id, 'json'),
       utf8.encode(const JsonEncoder.withIndent('  ').convert(summary.toJson())),
     );
@@ -85,7 +85,7 @@ class SessionRepository {
     }
   }
 
-  static Future<void> _writeAtomic(File target, List<int> bytes) async {
+  static Future<void> writeAtomic(File target, List<int> bytes) async {
     final File tmp = File('${target.path}.tmp');
     await tmp.writeAsBytes(bytes, flush: true);
     await tmp.rename(target.path);

@@ -9,12 +9,15 @@ import '../dsp/contraction_detector.dart';
 import '../dsp/rms.dart';
 import '../models/recording_session.dart';
 import '../models/session_summary.dart';
+import '../models/subject.dart';
 import '../signal/emg_source.dart';
 import '../signal/simulated_emg_source.dart';
 import '../storage/csv_exporter.dart';
 import '../storage/session_repository.dart';
+import '../storage/subject_repository.dart';
 import 'history_sheet.dart';
 import 'scan_page.dart';
+import 'subject_sheet.dart';
 import 'widgets/contraction_list.dart';
 import 'widgets/emg_chart.dart';
 import 'widgets/envelope_chart.dart';
@@ -56,6 +59,10 @@ class _EmgHomePageState extends State<EmgHomePage> {
   final List<SessionSummary> _sessions = <SessionSummary>[];
   bool _isSaving = false;
 
+  /// False until the saved sessions are read: before that the per-subject
+  /// session count is unknown, so recording cannot start.
+  bool _historyLoaded = false;
+
   // Signal source (simulator or BLE device) and detection
   EmgSource _source = SimulatedEmgSource(sampleRateHz: 1000);
   StreamSubscription<List<double>>? _subscription;
@@ -76,8 +83,12 @@ class _EmgHomePageState extends State<EmgHomePage> {
   double get _elapsedSeconds => _sampleCounter / sampleRateHz;
 
   // Session metadata (coded subject ID only, no names)
-  final TextEditingController _subjectCodeController =
-      TextEditingController(text: 'SUB-01');
+  final SubjectRepository _subjectRepository = SubjectRepository();
+  final List<String> _subjects = <String>['SUB-01'];
+  String _selectedSubject = 'SUB-01';
+  List<SessionSummary> get _subjectSessions =>
+      sessionsOf(_sessions, _selectedSubject);
+
   String _selectedMuscleSide = 'Biceps — Right';
   static const List<String> _muscleSideOptions = <String>[
     'Biceps — Right',
@@ -92,9 +103,19 @@ class _EmgHomePageState extends State<EmgHomePage> {
   /// Running RMS over every incoming sample (O(1) per sample).
   late RunningRms _rms = RunningRms(_rmsWindowSamples);
 
-  /// True when the calibration was discarded because the RMS window changed,
-  /// so the status card can say why a new calibration is needed.
-  bool _needsRecalibration = false;
+  /// Why the calibration was discarded (RMS window or subject changed), for
+  /// the status card. Null if it was not.
+  String? _recalibrationReason;
+
+  /// Discards the calibration, if there is one, and tells the user why.
+  void _discardCalibration(String reason) {
+    if (!_detector.isCalibrated && !_detector.isCalibrating) return;
+    setState(() {
+      _detector.invalidateCalibration();
+      _recalibrationReason = reason;
+    });
+    _showMessage('$reason — calibrate again.');
+  }
 
   /// Changes the RMS window. Locked while recording, so a whole session uses
   /// one window, the one stored with it.
@@ -105,8 +126,6 @@ class _EmgHomePageState extends State<EmgHomePage> {
   /// calibration is discarded and the user is asked to calibrate again.
   void _setRmsWindowMs(int ms) {
     if (_isRecording || ms == _rmsWindowMs) return;
-    final bool hadCalibration =
-        _detector.isCalibrated || _detector.isCalibrating;
     setState(() {
       _rmsWindowMs = ms;
       // Refill the new window from the most recent raw samples, so the
@@ -114,15 +133,9 @@ class _EmgHomePageState extends State<EmgHomePage> {
       final int n = _rmsWindowSamples;
       _rms = RunningRms(n)
         ..addAll(_plotRawUv.skip(max(0, _plotRawUv.length - n)));
-      if (hadCalibration) {
-        _detector.invalidateCalibration();
-        _needsRecalibration = true;
-      }
     });
     // Shown once: while dragging, later changes find no calibration left.
-    if (hadCalibration) {
-      _showMessage('RMS window changed — calibrate again.');
-    }
+    _discardCalibration('RMS window changed');
   }
 
   @override
@@ -152,7 +165,7 @@ class _EmgHomePageState extends State<EmgHomePage> {
       _plotTimeSec.clear();
       _sampleCounter = 0;
       _detector = _newDetector(hFactor: _detector.hFactor);
-      _needsRecalibration = false;
+      _recalibrationReason = null;
       // New source, possibly a different fs: rebuild the RMS window.
       _rms = RunningRms(_rmsWindowSamples);
     });
@@ -208,18 +221,104 @@ class _EmgHomePageState extends State<EmgHomePage> {
     }
   }
 
+  /// Loads the saved sessions and subjects. Codes found only in sessions are
+  /// added to the subjects, so every recording can be reached.
   Future<void> _loadSessions() async {
     try {
       final List<SessionSummary> saved = await _repository.listSummaries();
+      final stored = await _subjectRepository.load();
       if (!mounted) return;
+      final Set<String> codes = <String>{
+        ...stored.codes,
+        for (final SessionSummary s in saved) s.subjectCode,
+      };
+      if (codes.isEmpty) codes.add('SUB-01');
       setState(() {
         _sessions
           ..clear()
           ..addAll(saved);
+        _subjects
+          ..clear()
+          ..addAll(codes.toList()..sort());
+        _selectedSubject = codes.contains(stored.selected)
+            ? stored.selected!
+            : _subjects.first;
+        _historyLoaded = true;
       });
     } catch (e) {
       _showMessage('Could not load saved sessions: $e');
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Subjects (B4)
+  // ---------------------------------------------------------------------------
+
+  void _openSubjectSheet() {
+    showSubjectSheet(
+      context,
+      subjects: () => _subjects,
+      selected: () => _selectedSubject,
+      sessionCount: (code) => sessionsOf(_sessions, code).length,
+      onSelect: _selectSubject,
+      onAdd: (code) {
+        setState(() => _subjects
+          ..add(code)
+          ..sort());
+        _selectSubject(code);
+      },
+      onRemove: (code) {
+        setState(() => _subjects.remove(code));
+        if (code == _selectedSubject) {
+          _selectSubject(_subjects.first);
+        } else {
+          _saveSubjects();
+        }
+      },
+    );
+  }
+
+  /// Another person has another rest level, so the calibration of the
+  /// previous subject must not be used for the new one.
+  void _selectSubject(String code) {
+    if (code == _selectedSubject) return;
+    setState(() => _selectedSubject = code);
+    _discardCalibration('Subject changed');
+    _saveSubjects();
+  }
+
+  Future<void> _saveSubjects() async {
+    try {
+      await _subjectRepository.save(_subjects, _selectedSubject);
+    } catch (e) {
+      _showMessage('Could not save the subject list: $e');
+    }
+  }
+
+  Future<void> _showSessionLimitDialog() async {
+    final bool? open = await showDialog<bool>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('Session limit reached'),
+        content: Text(
+          '$_selectedSubject already has ${_subjectSessions.length} sessions '
+          '(limit: $maxSessionsPerSubject).\n\n'
+          'Export the ones you need as CSV and delete at least one to record '
+          'again. Nothing is deleted automatically.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dctx).pop(true),
+            child: const Text('Open sessions'),
+          ),
+        ],
+      ),
+    );
+    if (open == true && mounted) _openHistorySheet();
   }
 
   void _showMessage(String text) {
@@ -233,7 +332,6 @@ class _EmgHomePageState extends State<EmgHomePage> {
     final EmgSource s = _source;
     if (s is BleEmgSource) s.linkState.removeListener(_onLinkStateChanged);
     _source.dispose();
-    _subjectCodeController.dispose();
     super.dispose();
   }
 
@@ -306,12 +404,16 @@ class _EmgHomePageState extends State<EmgHomePage> {
   void _startCalibration() {
     setState(() {
       _detector.startCalibration();
-      _needsRecalibration = false;
+      _recalibrationReason = null;
     });
   }
 
   void _toggleRecording() {
     if (!_isRecording) {
+      if (isSessionLimitReached(_sessions, _selectedSubject)) {
+        _showSessionLimitDialog();
+        return;
+      }
       setState(() {
         _isRecording = true;
         _recordingStartTime = DateTime.now();
@@ -328,9 +430,6 @@ class _EmgHomePageState extends State<EmgHomePage> {
 
   void _saveCurrentSession({bool reachedLimit = false}) {
     final contractions = _detector.contractions;
-    final String code = _subjectCodeController.text.trim().isEmpty
-        ? 'ANON-01'
-        : _subjectCodeController.text.trim();
     final double durationSec = _recTimeSec.length >= 2
         ? max(0.0, _recTimeSec.last - _recTimeSec.first)
         : 0.0;
@@ -342,7 +441,7 @@ class _EmgHomePageState extends State<EmgHomePage> {
     final RecordingSession session = RecordingSession(
       id: 'SES-${DateTime.now().millisecondsSinceEpoch}',
       timestamp: _recordingStartTime ?? DateTime.now(),
-      subjectCode: code,
+      subjectCode: _selectedSubject,
       muscleAndSide: _selectedMuscleSide,
       sampleRateHz: sampleRateHz,
       durationSec: durationSec,
@@ -407,7 +506,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
   void _openHistorySheet() {
     showHistorySheet(
       context,
-      sessions: _sessions,
+      subjectCode: _selectedSubject,
+      sessionsOfSubject: () => _subjectSessions,
       onExport: _exportSessionCsv,
       onDelete: _deleteSession,
     );
@@ -448,8 +548,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
             tooltip: 'Session history',
             onPressed: _openHistorySheet,
             icon: Badge(
-              isLabelVisible: _sessions.isNotEmpty,
-              label: Text('${_sessions.length}'),
+              isLabelVisible: _subjectSessions.isNotEmpty,
+              label: Text('${_subjectSessions.length}'),
               child: const Icon(Icons.history),
             ),
           ),
@@ -551,8 +651,8 @@ class _EmgHomePageState extends State<EmgHomePage> {
       );
     } else {
       calibrationInfo = Text(
-        _needsRecalibration
-            ? 'RMS window changed to $_rmsWindowMs ms — press "Calibrate" '
+        _recalibrationReason != null
+            ? '$_recalibrationReason — press "Calibrate" '
                 'and relax for 4 s to compute new thresholds.'
             : 'Not calibrated — press "Calibrate" and relax for 4 s.',
         style: theme.textTheme.bodySmall
@@ -675,7 +775,9 @@ class _EmgHomePageState extends State<EmgHomePage> {
         SizedBox(
           width: double.infinity,
           child: FilledButton.icon(
-            onPressed: (_isRunning && !_isSaving) ? _toggleRecording : null,
+            onPressed: (_isRunning && !_isSaving && _historyLoaded)
+                ? _toggleRecording
+                : null,
             style: _isRecording
                 ? FilledButton.styleFrom(backgroundColor: Colors.red)
                 : null,
@@ -767,14 +869,20 @@ class _EmgHomePageState extends State<EmgHomePage> {
   Widget _buildSessionMetadata() {
     return Column(
       children: [
-        TextField(
-          controller: _subjectCodeController,
-          enabled: !_isRecording,
-          decoration: const InputDecoration(
-            labelText: 'Subject code',
-            helperText: 'Use a code only — never a name',
-            border: OutlineInputBorder(),
-            isDense: true,
+        // Locked while recording, so a session belongs to one subject.
+        InkWell(
+          onTap: (_isRecording || !_historyLoaded) ? null : _openSubjectSheet,
+          child: InputDecorator(
+            decoration: InputDecoration(
+              labelText: 'Subject',
+              helperText: '${_subjectSessions.length}/$maxSessionsPerSubject '
+                  'sessions saved',
+              border: const OutlineInputBorder(),
+              isDense: true,
+              enabled: !_isRecording,
+              suffixIcon: const Icon(Icons.arrow_drop_down),
+            ),
+            child: Text(_selectedSubject),
           ),
         ),
         const SizedBox(height: 12),

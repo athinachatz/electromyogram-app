@@ -19,8 +19,8 @@ void main() {
   group('EmgDeviceConfig.team', () {
     const EmgDeviceConfig c = EmgDeviceConfig.team;
 
-    test('matches the hardware: 1000 Hz, gain 546, 44-byte packets', () {
-      expect(c.sampleRateHz, 1000);
+    test('matches the hardware: 2000 Hz, gain 546, 44-byte packets', () {
+      expect(c.sampleRateHz, 2000);
       expect(c.gain, 546);
       expect(EmgBleProtocol.packetLength, 44);
       expect(EmgBleProtocol.minMtu, 47);

@@ -1,15 +1,17 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/session_summary.dart';
+import '../models/subject.dart';
 
-/// Bottom sheet listing the saved sessions (Section B4), with CSV export and
-/// delete.
+/// Bottom sheet listing the saved sessions of one subject (Section B4), with
+/// CSV export and delete.
 ///
-/// [sessions] is the page's own list: [onDelete] removes from it, and the
-/// sheet redraws itself afterwards.
+/// [sessionsOfSubject] is called on every redraw, so the list is up to date
+/// after [onDelete].
 void showHistorySheet(
   BuildContext context, {
-  required List<SessionSummary> sessions,
+  required String subjectCode,
+  required List<SessionSummary> Function() sessionsOfSubject,
   required Future<void> Function(SessionSummary) onExport,
   required Future<void> Function(SessionSummary) onDelete,
 }) {
@@ -24,6 +26,7 @@ void showHistorySheet(
           maxChildSize: 0.92,
           expand: false,
           builder: (_, scrollController) {
+            final List<SessionSummary> sessions = sessionsOfSubject();
             return Padding(
               padding: const EdgeInsets.all(16),
               child: Column(
@@ -32,9 +35,12 @@ void showHistorySheet(
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        'Session History (${sessions.length})',
-                        style: Theme.of(context).textTheme.titleLarge,
+                      Expanded(
+                        child: Text(
+                          '$subjectCode — ${sessions.length}'
+                          '/$maxSessionsPerSubject sessions',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
                       ),
                       IconButton(
                         onPressed: () => Navigator.of(ctx).pop(),
@@ -47,7 +53,7 @@ void showHistorySheet(
                     const Expanded(
                       child: Center(
                         child: Text(
-                          'No sessions saved yet.\nPress "Start Session" and then "Stop & Save".',
+                          'No sessions saved for this subject yet.\nPress "Start Session" and then "Stop & Save".',
                           textAlign: TextAlign.center,
                         ),
                       ),

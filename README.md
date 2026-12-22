@@ -23,6 +23,7 @@ also be used and tested without hardware.
 - [BLE protocol (team ESP32 firmware, Part A)](#ble-protocol-team-esp32-firmware-part-a)
 - [Signal sources](#signal-sources)
 - [Part B2: real-time display and RMS envelope](#part-b2-real-time-display-and-rms-envelope)
+- [Part B4: subjects and session history](#part-b4-subjects-and-session-history)
 - [Tests](#tests)
 
 ## Features
@@ -32,7 +33,7 @@ also be used and tested without hardware.
 | **B1** Connection | Scans for the device (`AUTH_EMG_Team`) and connects to it. Shows the link status (streaming / reconnecting / disconnected) and the number of lost samples. Reconnects automatically (up to 10 attempts, 2 s apart). |
 | **B2** Display | 5 s scrolling plot in µV at the electrodes, plus an RMS envelope with an adjustable window (50–250 ms). Up to 50 updates/s. Downsampling is used for display only. |
 | **B3** Detection | 4 s rest calibration (μ₀, σ₀). Hysteresis thresholds T_on = μ₀ + hσ₀ and T_off = μ₀ + 0.7hσ₀, with adjustable h (1–6). Minimum contraction duration 50 ms. For each contraction: start, duration, peak RMS, mean RMS. Markers on the plot, a counter and vibration. |
-| **B4** Sessions | Records up to 2 min per session with subject code, muscle/side, duration, contraction count, mean contraction duration and the full signal. Session list, CSV export, data stored only on the phone. |
+| **B4** Sessions | Separate sessions for each subject code, up to 15 per subject. Records up to 2 min per session with subject code, muscle/side, duration, contraction count, mean contraction duration and the full signal. Session list, CSV export, data stored only on the phone. |
 
 ## Building and running
 
@@ -92,7 +93,7 @@ for installing on a phone but not for publishing on Google Play.
    subject, electrode placement, device or RMS window.
 3. **Adjust.** Set **h** (sensitivity) and the **RMS window**. Changing the
    window discards the calibration.
-4. **Record.** Enter the subject **code** (not a name) and the muscle/side, then
+4. **Record.** Choose the **subject** (or add a new code) and the muscle/side, then
    start recording. The RMS window slider is locked while recording.
 5. **Review and export.** Open the session list to see saved sessions and
    export them as CSV.
@@ -120,14 +121,16 @@ lib/
 ├── dsp/
 │   ├── rms.dart                 running RMS envelope                         (B2)
 │   └── contraction_detector.dart  calibration, hysteresis, min duration      (B3)
-├── models/                      contraction, session and summary data classes
+├── models/                      contraction, session, summary and subject data
 ├── storage/
 │   ├── session_repository.dart  saves sessions on the phone                  (B4)
+│   ├── subject_repository.dart  saves the list of subject codes              (B4)
 │   └── csv_exporter.dart        CSV export                                   (B4)
 └── ui/
     ├── home_page.dart           main screen: processing loop, controls, status
     ├── scan_page.dart           device scan and connection                   (B1)
-    ├── history_sheet.dart       list of saved sessions                       (B4)
+    ├── history_sheet.dart       saved sessions of the selected subject       (B4)
+    ├── subject_sheet.dart       choose, add or remove a subject              (B4)
     └── widgets/                 EMG and RMS charts, contraction list, chart helpers
 test/                            unit tests (DSP, BLE protocol, storage)
 ```
@@ -143,7 +146,7 @@ Everything about the protocol is in `lib/ble/ble_protocol.dart`.
 | Service UUID | `4fafc201-1fb5-459e-8fcc-c5c9c331914b` |
 | Characteristic (NOTIFY) | `beb5483e-36e1-4688-b7f5-ea07361b26a8` (CCCD 0x2902) |
 | Packet | 44 bytes, little-endian: `uint32` counter + 20 × `uint16` voltage at the ADC pin in mV |
-| Sampling | 1000 Hz hardware timer, i.e. 20 samples per packet and 50 packets/s, **only while a phone is connected** |
+| Sampling | 2000 Hz hardware timer, i.e. 20 samples per packet and 100 packets/s, **only while a phone is connected** |
 | ADC | `analogReadMilliVolts()`, 11 dB attenuation (≈ 0–3.1 V), factory-calibrated |
 | Total analog gain | 546 |
 | MTU | the app requests 247; at least 47 is required for a 44-byte packet |
@@ -233,7 +236,7 @@ emulator, which has no Bluetooth.
 SimulatedEmgSource({int sampleRateHz = 1000, Random? rng})
 ```
 
-- `sampleRateHz`: sampling rate, 1000 Hz by default (same as the ESP32 firmware).
+- `sampleRateHz`: sampling rate, 1000 Hz by default (the ESP32 samples at 2000 Hz).
 - `rng`: optional random generator. Passing `Random(42)` makes the signal
   reproducible, which is useful in tests.
 
@@ -241,9 +244,9 @@ SimulatedEmgSource({int sampleRateHz = 1000, Random? rng})
 
 `start()` creates a `Timer.periodic` that fires every **20 ms**. Each tick
 produces `sampleRateHz × 20 / 1000` samples (= **20 samples** at 1 kHz) and
-pushes them to the stream as one batch. This gives 50 batches/s, which is
-the same packet rate as the real device (20 samples per BLE notification
-every 20 ms), so the app sees the same data rate in both modes.
+pushes them to the stream as one batch. This gives 50 batches/s. The
+real device sends the same batch size twice as often (2000 Hz: 20 samples per BLE
+notification every 10 ms).
 
 The stream is a *broadcast* stream. `stop()` cancels the timer, and `dispose()`
 also closes the stream.
@@ -323,7 +326,7 @@ B2 asks for:
 ### Data flow
 
 ```
-EmgSource                      batches of 20 samples every 20 ms, in µV
+EmgSource                      batches of 20 samples every 20 ms (simulator) or 10 ms (ESP32), in µV
    │
    ▼
 _onSamples(batch)              lib/ui/home_page.dart, for EVERY sample:
@@ -335,7 +338,7 @@ _onSamples(batch)              lib/ui/home_page.dart, for EVERY sample:
    │
    ├─ trim the plot buffers to the last 5 s
    ▼
-setState()                     one repaint per batch (≈ 50 per second)
+setState()                     one update per batch
    │
    ▼
 EmgChart / EnvelopeChart       downsample to ≈ 600 points and draw
@@ -369,7 +372,7 @@ ADC counts or the voltage at the ADC pin:
 
 ### 2. The 5 s scrolling window
 
-- `windowSeconds = 5.0`. The plot buffers hold `fs × 5` samples (5000 at 1 kHz).
+- `windowSeconds = 5.0`. The plot buffers hold `fs × 5` samples (5000 at 1 kHz, 10000 at 2 kHz).
   After each batch the oldest samples beyond this are removed.
 - **Time comes from the sample counter**, not from the phone's clock:
   `t = _sampleCounter / sampleRateHz`. BLE packets arrive irregularly, but the
@@ -458,7 +461,7 @@ would lag behind the signal.
 
 ### 6. Frame rate (≥ 20 fps)
 
-- The sources deliver a batch every 20 ms. Each batch triggers one `setState()`,
+- The sources deliver a batch every 20 ms (simulator) or 10 ms (ESP32). Each batch triggers one `setState()`,
   so the plots are updated **up to 50 times per second**.
 - Each chart draws about 600 points instead of 5000, and there is no animation,
   which keeps every frame cheap.
@@ -472,6 +475,62 @@ would lag behind the signal.
   DevTools performance overlay).
 - `fl_chart` redraws the whole chart on every update. That is fine at about 600 points,
   but it would not scale to drawing all 5000 samples.
+
+## Part B4: subjects and session history
+
+| Requirement | Where it is implemented |
+|---|---|
+| Session = date/time, muscle and side, duration, contraction count and mean duration, signal | `lib/models/recording_session.dart`, `session_summary.dart` |
+| Session list | `lib/ui/history_sheet.dart` |
+| CSV export | `RecordingSession.toCsvString`, `lib/storage/csv_exporter.dart` |
+| Data stays on the device | `lib/storage/` (the app's private folder) |
+| Persons identified by code, not name | `lib/models/subject.dart`, `lib/ui/subject_sheet.dart` |
+
+### Subjects
+
+Each person is a **code** such as `SUB-01`. There is no login or password: the
+code only separates the recordings of different people.
+
+- Tap **Subject** on the main screen to choose or add a code. Codes have 2–12
+  characters (A–Z, 0–9, `-`, `_`) and must include a digit, which helps to avoid
+  typing a name. Case is ignored.
+- The session list shows only the sessions of the selected subject.
+- The subject cannot be changed while recording.
+- Changing the subject **discards the calibration**, because the rest level
+  (μ₀, σ₀) differs from person to person.
+- Only a subject without sessions can be removed, so removing one never deletes
+  a recording.
+
+### Limit of 15 sessions per subject
+
+The limit is `maxSessionsPerSubject` in `lib/models/subject.dart`. At 15 sessions
+the app does not start a new recording. It asks the user to export and delete old
+ones, and never deletes anything by itself.
+
+### Files on the phone
+
+```
+<app documents>/
+├── subjects.json          subject codes and the selected one
+└── sessions/
+    ├── <id>.json          session details (read for the list)
+    └── <id>.bin           signal, 17 bytes per sample
+```
+
+A 2 min session takes about 2 MB at 1000 Hz and 4 MB at 2000 Hz.
+
+### CSV format
+
+Lines starting with `#` hold the session details. Then there is one row per sample:
+
+```
+# Subject Code: SUB-01
+# Sample Rate (Hz): 2000
+# Contraction Count: 3
+...
+time_s,emg_raw_uv,emg_rms_uv,contraction_active
+5.7890,-509.420,109.444,1
+```
 
 ## Tests
 
@@ -488,6 +547,7 @@ flutter analyze
 | `test/dsp_test.dart` | `RunningRms` (constant signal, sine → A/√2, window length, no accumulated rounding error) and `ContractionDetector` (calibration, thresholds, minimum duration, hysteresis, counting, invalidating the calibration) |
 | `test/ble_protocol_test.dart` | packet decoding, mV → µV with gain 546, lost-packet counting with 32-bit wrap-around, DC tracking |
 | `test/session_repository_test.dart` | saving, loading, listing and deleting sessions; corrupt or truncated files |
+| `test/subject_test.dart` | subject code rules, 15-session limit per subject, saving the subject list |
 
 The BLE link itself (scan, connect, reconnect) cannot be unit-tested. It was
 checked by hand with a phone and the team's ESP32.
